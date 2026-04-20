@@ -20,13 +20,15 @@ Tracing:
     chat-blocking errors).
 """
 
-import base64
+from pydantic import BaseModel
+import aiohttp
+import asyncio
 import os
 import time
 import uuid
-
-import aiohttp
-from pydantic import BaseModel
+import base64
+import json
+from typing import Optional
 
 
 class _LangfuseClient:
@@ -72,7 +74,7 @@ class Pipe:
     def pipes(self) -> list[dict]:
         return [{"id": "n8n_tool", "name": self.name}]
 
-    async def pipe(self, body: dict, __user__: dict | None = None) -> str:
+    async def pipe(self, body: dict, __user__: Optional[dict] = None) -> str:
         if not self.valves.N8N_WEBHOOK_URL:
             return (
                 "n8n Tool Agent is not configured. "
@@ -86,7 +88,13 @@ class Pipe:
         if self.valves.N8N_BEARER_TOKEN:
             headers["Authorization"] = f"Bearer {self.valves.N8N_BEARER_TOKEN}"
 
-        chat_id = body.get("session_id") or body.get("chat_id") or str(uuid.uuid4())
+        chat_id = (
+            body.get("chat_id")
+            or body.get("session_id")
+            or (body.get("metadata") or {}).get("chat_id")
+            or (body.get("metadata") or {}).get("session_id")
+            or str(uuid.uuid4())
+        )
         user_id = (__user__ or {}).get("id", "anonymous")
 
         payload = {
@@ -104,7 +112,7 @@ class Pipe:
 
         result_text: str
         status_code: int = 0
-        error: str | None = None
+        error: Optional[str] = None
 
         try:
             async with aiohttp.ClientSession() as session:
@@ -125,7 +133,7 @@ class Pipe:
                         text = await resp.text()
                         error = f"HTTP {resp.status}"
                         result_text = f"n8n returned HTTP {resp.status}: {text[:500]}"
-        except TimeoutError:
+        except asyncio.TimeoutError:
             error = "timeout"
             result_text = (
                 f"n8n tool timed out after {self.valves.TIMEOUT_SECONDS}s. "

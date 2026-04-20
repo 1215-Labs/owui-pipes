@@ -14,14 +14,15 @@ volume that ships `n8n_tool.py`. It is registered as a Function (`type='filter'`
 OpenWebUI; if `is_global=1` it runs on every model.
 """
 
-import base64
+from pydantic import BaseModel
+import aiohttp
 import os
 import re
 import time
 import uuid
+import base64
+from typing import Optional
 
-import aiohttp
-from pydantic import BaseModel
 
 PROMPT_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("override-instructions", re.compile(r"\bignore (all|any|the) (previous|above|prior) (instructions?|prompts?|rules?)\b", re.IGNORECASE)),
@@ -114,6 +115,25 @@ def _detect_injection(text: str) -> list[str]:
     return [name for name, pattern in PROMPT_INJECTION_PATTERNS if pattern.search(text)]
 
 
+def _resolve_session_id(body: dict) -> str:
+    """Best-effort extraction of the OWUI chat/session id.
+
+    OWUI passes it under different keys depending on the call site. Checking all
+    of them gives Langfuse traces a stable session_id so the UI can stitch
+    multi-turn conversations and downstream pipe / n8n calls together (L3).
+    """
+    for key in ("chat_id", "session_id"):
+        v = body.get(key)
+        if v:
+            return str(v)
+    meta = body.get("metadata") or {}
+    for key in ("chat_id", "session_id"):
+        v = meta.get(key)
+        if v:
+            return str(v)
+    return "no-session"
+
+
 class Filter:
     class Valves(BaseModel):
         BLOCK_ON_INJECTION: bool = True
@@ -128,7 +148,7 @@ class Filter:
         self.name = "Safety Filter"
         self._langfuse = _LangfuseClient()
 
-    async def inlet(self, body: dict, __user__: dict | None = None) -> dict:
+    async def inlet(self, body: dict, __user__: Optional[dict] = None) -> dict:
         messages = body.get("messages", [])
         if not messages:
             return body
@@ -140,7 +160,7 @@ class Filter:
         if not hits:
             return body
         user_id = (__user__ or {}).get("id", "anonymous")
-        session_id = body.get("session_id") or body.get("chat_id") or "no-session"
+        session_id = _resolve_session_id(body)
         await self._langfuse.emit_score(
             name="prompt_injection_detected",
             value=1.0,
@@ -152,7 +172,7 @@ class Filter:
             raise Exception(self.valves.BLOCK_RESPONSE_TEMPLATE.format(patterns=",".join(hits)))
         return body
 
-    async def outlet(self, body: dict, __user__: dict | None = None) -> dict:
+    async def outlet(self, body: dict, __user__: Optional[dict] = None) -> dict:
         if not self.valves.REDACT_OUTLET:
             return body
         messages = body.get("messages", [])
@@ -168,7 +188,7 @@ class Filter:
         last["content"] = redacted
         body["messages"] = [*messages[:-1], last]
         user_id = (__user__ or {}).get("id", "anonymous")
-        session_id = body.get("session_id") or body.get("chat_id") or "no-session"
+        session_id = _resolve_session_id(body)
         await self._langfuse.emit_score(
             name="secret_redacted_in_response",
             value=float(len(hits)),
